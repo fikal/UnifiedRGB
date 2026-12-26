@@ -186,7 +186,22 @@ public sealed class GigabyteIt5711 : IRgbDevice, IZoneWritable, IHardwareModes
         // in UpdateZone has nothing to allocate and nothing to insert.
         foreach (var def in ZoneDefs)
             if (def.Kind == ZoneKind.Fan) _fanLast[def.Id] = new Rgb[def.Count];
+        LampArrayOff();
         ResetController();
+    }
+
+    /// <summary>Take the board out of LampArray (Windows Dynamic Lighting)
+    /// mode, when it says it has one: bit 1 of the support flags at byte 11 of
+    /// the 0x60 report, then command 0x48 with 0. Both from OpenRGB's
+    /// RGBFusion2USBController constructor. Not enough while Windows is driving
+    /// the board - WindowsLighting.Release is what stops that.</summary>
+    void LampArrayOff()
+    {
+        lock (_writeLock)
+        {
+            var rpt = new byte[BUF]; rpt[0] = REPORT_ID;
+            if (Cc(0x60) && _hid.GetFeature(rpt) && (rpt[11] & 0x02) != 0) Cc(0x48, 0);
+        }
     }
 
     public static GigabyteIt5711? TryOpen()
@@ -196,7 +211,11 @@ public sealed class GigabyteIt5711 : IRgbDevice, IZoneWritable, IHardwareModes
             var r = HidNative.OpenFirst("GigabyteIt5711", VID, pid,
                 h => h.UsagePage == RGB_USAGE_PAGE && h.Usage == RGB_USAGE,
                 fallbackPick: h => h.UsagePage == RGB_USAGE_PAGE);
-            if (r != null) return new GigabyteIt5711(r.Value.Handle, pid);
+            if (r == null) continue;
+            // Before the constructor's first write: Windows must have let go
+            // of the board by the time it is reset and painted.
+            WindowsLighting.Release("GigabyteIt5711", VID, pid);
+            return new GigabyteIt5711(r.Value.Handle, pid);
         }
         return null;
     }

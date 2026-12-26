@@ -204,6 +204,47 @@ static class GigabyteDriverSuite
             board.Dispose();
         }
 
+        /*---------------- (e) LampArray mode off at open ----------------*/
+        {
+            t.Section("(e) LampArray mode off at open");
+            static byte[] Info(byte flags) { var r = new byte[64]; r[0] = 0xCC; r[1] = 1; r[11] = flags; return r; }
+            foreach (var (flags, expect) in new[] { ((byte)0x03, true), ((byte)0x01, false) })
+            {
+                var hid = new FakeHid { Respond = q => q[1] == 0x60 ? Info(flags) : null };
+                using var board = new GigabyteIt5711(hid, 0x5711);
+                int off = hid.Features.FindIndex(p => p[1] == 0x48);
+                t.Equal(expect, off >= 0, $"gigabyte(e): support flags 0x{flags:X2} -> lamp-array-off sent: {expect}");
+                if (off >= 0)
+                    t.Check(hid.Features[off][2] == 0 && off < hid.Features.FindIndex(IsEffect),
+                        "gigabyte(e): the mode is switched off before the first effect register is written");
+            }
+        }
+
+        /*---------------- (f) Windows Dynamic Lighting, on a scratch key ----------------*/
+        {
+            t.Section("(f) Windows Dynamic Lighting released per device");
+            const string path = @"\\?\hid#vid_048d&pid_5711&mi_00#a&1&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+            string scratch = @"Software\UnifiedRgbTests-" + Guid.NewGuid().ToString("N");
+            var hive = Microsoft.Win32.Registry.CurrentUser;
+            string devKey = $@"{scratch}\Devices\{path[4..]}", otherKey = $@"{scratch}\Devices\hid#other";
+            object? Get(string key) { using var k = hive.OpenSubKey(key); return k?.GetValue("AmbientLightingEnabled"); }
+            void Set(string key, int v) { using var k = hive.CreateSubKey(key); k.SetValue("AmbientLightingEnabled", v); }
+            bool Release() => UnifiedRgb.Core.Native.WindowsLighting.ReleaseIn(hive, scratch, path);
+            try
+            {
+                t.Check(!Release() && Get(devKey) == null, "lighting(f): no Dynamic Lighting on this Windows: nothing is created");
+                Set(scratch, 0);
+                t.Check(!Release() && Get(devKey) == null, "lighting(f): off for everything: left alone");
+                Set(scratch, 1);
+                t.Check(Release() && Get(devKey) is 0, "lighting(f): a device with no key of its own is switched off");
+                Set(devKey.ToUpperInvariant(), 1); Set(otherKey, 1);
+                t.Check(Release() && Get(devKey) is 0, "lighting(f): an enabled device is switched off, whatever the case of its key");
+                t.Check(Get(scratch) is 1 && Get(otherKey) is 1, "lighting(f): the global switch and other devices are untouched");
+                t.Check(!Release(), "lighting(f): already off: reports no change");
+            }
+            finally { hive.DeleteSubKeyTree(scratch, throwOnMissingSubKey: false); }
+        }
+
         t.Section("partial stream failure followed by the last successful color");
         var original = HardwareConfig.Load();
         try
