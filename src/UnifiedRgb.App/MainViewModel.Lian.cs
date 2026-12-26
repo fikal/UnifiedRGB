@@ -32,21 +32,86 @@ public sealed partial class MainViewModel
     public bool IsGigabyteSelected => SelectedDevice is GigabyteIt5711;
 
     /// <summary>Light a header white so the user can see which fans answer
-    /// (works regardless of the header's configured state or color order).</summary>
+    /// (works regardless of the header's configured state or color order).
+    ///
+    /// The board's running effects are paused first, kept WANTED the way the
+    /// dark keeps them (TargetFx.HeldBase), and EndHeaderTest starts them again.
+    /// They have to be: SetHeaderLeds leaves the board marked for re-init, so
+    /// the next effect frame on ANY header re-sent the saved counts and effect
+    /// mask and took the white back off within a frame. With an effect on the
+    /// board, Test lit nothing anyone could see and read as a label. Paused on
+    /// every press, not once: a relight while the dialog is open restarts them.
+    ///
+    /// The LED count is capped where the dialog caps it. This used to cut it to
+    /// 64 on its own: a 100-LED strip tested short, the user "fixed" the count
+    /// to match, and the saved header came out short for real.
+    ///
+    /// Only ONE header is ever lit by a test. Testing B after A first puts the
+    /// whole board back (the same write EndHeaderTest makes), then lights B:
+    /// SetHeaderLeds touches only its own header, and with the effects paused
+    /// nothing else repainted A, so A stayed white while the dialog marked B
+    /// as the one under test - and the user ticked the wrong header. The same
+    /// when the count shrinks on one header: the LEDs past the new count are
+    /// blanked first (see UndoLastTest). One key for every test on the board,
+    /// so a fast run of presses lands only the last one.</summary>
     public void TestHeader(int header, int leds)
     {
         var dev = Devices.OfType<GigabyteIt5711>().FirstOrDefault();
         if (dev == null) return;
-        var white = Enumerable.Repeat(Rgb.White, Math.Clamp(leds, 1, 64)).ToArray();
-        _applier.Post(LaneOf(dev), ("hdrtest", header), () =>
+        PauseEffectsForHeaderTest(dev);
+        var white = Enumerable.Repeat(Rgb.White, Math.Clamp(leds, 1, HeaderConfigDialog.MaxHeaderLeds)).ToArray();
+        _applier.Post(LaneOf(dev), HeaderTestKey(dev), () =>
         {
             lock (EffectEngine.WriteGateFor(dev))   // ordered against a running effect's frames
             {
+                if (_litHeader is { } lit && (lit.Header != header || lit.Leds > white.Length))
+                    UndoLastTest(dev, lit);
                 _lighting.NoteOtherWrite(dev);
                 dev.SetHeaderLeds(header, white);
+                _litHeader = new HeaderTestMark(header, white.Length);
             }
         });
     }
+
+    static object HeaderTestKey(GigabyteIt5711 dev) => ("hdrtest", dev);
+
+    /// <summary>What the last test lit, read and written on the board's applier
+    /// lane under its write gate. Header and count only, not the instance: a
+    /// Save & Rescan replaces the instance but not the board, and its LEDs are
+    /// still white.</summary>
+    sealed record HeaderTestMark(int Header, int Leds);
+    volatile HeaderTestMark? _litHeader;
+
+    /// <summary>Take the last test off the hardware: black on every LED it lit,
+    /// then the whole board as it should look now (WriteWhatItShows: the black
+    /// in the dark, a client's picture, else the user's lighting). The black
+    /// comes first because the put-back only re-sends the header's CONFIGURED
+    /// count: a 100-LED test on an 8-LED header left LEDs 9-100 to whatever the
+    /// firmware does with LEDs past its count, which no one has checked on a
+    /// board. Caller holds the write gate, on the lane.</summary>
+    void UndoLastTest(GigabyteIt5711 dev, HeaderTestMark lit)
+    {
+        dev.SetHeaderLeds(lit.Header, new Rgb[lit.Leds]);
+        _lighting.WriteWhatItShows(dev, "header test undone");
+    }
+
+    /// <summary>Black on every LED the last test lit, and forget the test. On
+    /// the board's lane under its write gate, on the tests' own key: it
+    /// replaces a test still queued (that test would light white after this),
+    /// and it reads the mark when it runs. Nothing is written if no test lit
+    /// anything. The dialog closing calls it, and so does LightsOff: the black
+    /// frame covers only the header's configured count, so with the dialog
+    /// open a locked PC kept LEDs a test lit past that count (or on an
+    /// unticked header, the Test button's main use) white through the dark.</summary>
+    void BlankHeaderTest(GigabyteIt5711 dev) =>
+        _applier.Post(LaneOf(dev), HeaderTestKey(dev), () =>
+        {
+            lock (EffectEngine.WriteGateFor(dev))
+            {
+                if (_litHeader is { } lit) dev.SetHeaderLeds(lit.Header, new Rgb[lit.Leds]);
+                _litHeader = null;
+            }
+        });
 
     /// <summary>Undo a header test: write the whole board again (SetHeaderLeds
     /// leaves the header marked for re-init, so this write also restores its
@@ -61,7 +126,40 @@ public sealed partial class MainViewModel
     public void EndHeaderTest()
     {
         var dev = Devices.OfType<GigabyteIt5711>().FirstOrDefault();
-        if (dev != null) _lighting.PutBack(dev, "header test undone");
+        if (dev == null) { _litHeader = null; return; }
+        BlankHeaderTest(dev);   // then the put-back, posted to the end of the same lane: it lands after
+        _lighting.PutBack(dev, "header test undone");
+        // The effects the test paused. In the dark, or under an SDK client,
+        // they stay pending: the relight or the client's release starts them,
+        // exactly as for any other pending effect. After Save & Rescan there is
+        // nothing pending: the rescan carried them to the new instance.
+        if (!LightsSuppressed && !_lighting.IsClientOwned(dev) && RestartPendingEffects(dev))
+            NotifyModeChanged();
+    }
+
+    /// <summary>Stop every effect running on the board and leave it pending
+    /// on its target, as LightsOff does (HeldBase = the colour it ran with).
+    /// Only RUNNING channels on this board are touched, read straight off the
+    /// reference: LiveChannel would null every stopped channel in the app on
+    /// the way, and CaptureEffects still records a stopped one (an effect the
+    /// engine's failure breaker stopped comes back through a rescan that way).
+    /// A stopped channel on the board is left as it is too: an overlapping
+    /// effect may have replaced it, and marking it would bring it back.</summary>
+    void PauseEffectsForHeaderTest(GigabyteIt5711 dev)
+    {
+        foreach (var fx in _targetFx.Values)
+            if (fx.Channel is { IsRunning: true } ch && ReferenceEquals(ch.Device, dev) && ChoiceOf(fx).Effect != null)
+            {
+                fx.HeldBase = ch.BaseColor;
+                fx.Channel = null;
+            }
+        // Every channel on the board, marked or not: one left running would
+        // undo the test on its next frame all the same. (Every effect start
+        // records its channel on a target, so in practice the two agree.)
+        if (_engine.ChannelsFor(dev).Count == 0) return;
+        _engine.StopRange(dev, 0, dev.LedCount);   // joins the workers: no frame lands after this
+        _lighting.NoteOtherWrite(dev);
+        UnifiedRgb.Core.Log.Info("lighting", $"{dev.Name}: effects paused for a header test");
     }
 
     /// <summary>Persist the new header layout and rebuild devices from it.</summary>

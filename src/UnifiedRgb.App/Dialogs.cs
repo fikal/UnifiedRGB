@@ -83,9 +83,24 @@ public static class Dialogs
 
         // Text boxes must keep their own mouse handling; anywhere else drags.
         win.MouseLeftButtonDown += (_, e) => { if (e.OriginalSource is not TextBox) try { win.DragMove(); } catch { } };
+        // Escape at window level and TUNNELLING, as ActivityWindow does: the
+        // themed CheckBox/ComboBox/Button styles swallow key presses on the
+        // focused control (MouseOnly_PreviewKeyDown in Styles.xaml), so once
+        // a checkbox had been clicked the bubbling handler never saw Escape and
+        // the header dialog stopped closing on it. An open drop-down keeps its
+        // Escape: it closes the list, not the dialog.
+        win.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Escape) return;
+            var focused = Keyboard.FocusedElement as DependencyObject;
+            if (focused is ComboBox { IsDropDownOpen: true }
+                || (focused != null && ItemsControl.ItemsControlFromItemContainer(focused) is ComboBox { IsDropDownOpen: true }))
+                return;
+            e.Handled = true;
+            onEscape();
+        };
         win.KeyDown += (_, e) =>
         {
-            if (e.Key == Key.Escape) onEscape();
             if (e.Key == Key.Enter) onEnter?.Invoke();
         };
         return (win, body);

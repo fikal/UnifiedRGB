@@ -15,7 +15,11 @@ public sealed class HeaderConfigDialog
     /// <summary>One limit for Test and Save. They disagreed (64 vs 256): a
     /// 100-LED strip tested short, the user "fixed" the count to match, and the
     /// saved device came out short for real.</summary>
-    const int MaxHeaderLeds = 256;
+    internal const int MaxHeaderLeds = 256;
+
+    /// <summary>The LED box as a count, the same for Test and Save. A box that
+    /// does not parse tested 12 LEDs and saved 8.</summary>
+    static int LedsOf(string text) => int.TryParse(text, out int n) ? Math.Clamp(n, 1, MaxHeaderLeds) : 8;
 
     static readonly string[] Orders = { "GRB", "RGB", "BGR", "RBG", "GBR", "BRG" };
 
@@ -43,6 +47,17 @@ public sealed class HeaderConfigDialog
         var rows = new List<(CheckBox On, TextBox Name, TextBox Leds, ComboBox Order, CheckBox Strip)>();
         var grid = new StackPanel();
 
+        // Test reads as a button: a hover shade like the dialog's own buttons,
+        // and the header under test stays in the accent colour until another
+        // is tested or the dialog closes. It had neither, so a press that
+        // changed nothing on screen looked like a click on a label.
+        var testNormal = Color.FromRgb(0x3A, 0x3D, 0x48);
+        var testHover = Color.FromRgb(0x4A, 0x4E, 0x5C);
+        var testLit = Color.FromRgb(0x4C, 0x6F, 0xFF);
+        Border? litTest = null;
+        void PaintTest(Border b, bool hover)
+            => b.Background = new SolidColorBrush(ReferenceEquals(b, litTest) ? testLit : hover ? testHover : testNormal);
+
         for (int header = 1; header <= 4; header++)
         {
             var existing = cfg.GigabyteArgbHeaders.FirstOrDefault(h => h.Header == header);
@@ -68,15 +83,22 @@ public sealed class HeaderConfigDialog
             int h = header;
             var test = new Border
             {
-                Background = new SolidColorBrush(Color.FromRgb(0x3A, 0x3D, 0x48)), CornerRadius = new CornerRadius(6),
+                Background = new SolidColorBrush(testNormal), CornerRadius = new CornerRadius(6),
                 Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(10, 0, 0, 0), Cursor = Cursors.Hand,
                 Child = new TextBlock { Text = "Test", Foreground = fgMain },
                 VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = $"Light header {header} white",
             };
+            test.MouseEnter += (_, _) => PaintTest(test, true);
+            test.MouseLeave += (_, _) => PaintTest(test, false);
             test.PreviewMouseLeftButtonDown += (_, e2) =>
             {
                 e2.Handled = true;
-                vm.TestHeader(h, int.TryParse(leds.Text, out int n) ? Math.Clamp(n, 1, MaxHeaderLeds) : 12);
+                var previous = litTest;
+                litTest = test;
+                if (previous != null && !ReferenceEquals(previous, test)) PaintTest(previous, false);
+                PaintTest(test, true);
+                vm.TestHeader(h, LedsOf(leds.Text));
             };
 
             var strip = new CheckBox
@@ -96,22 +118,23 @@ public sealed class HeaderConfigDialog
         buttons.Children.Add(Dialogs.Btn("Save & Rescan", true, () =>
         {
             // Only the header list is edited here; every other section of
-            // hardware.json (the Razer LED counts) rides along untouched.
-            var newCfg = new HardwareConfig { GigabyteArgbHeaders = new(), RazerLedCounts = cfg.RazerLedCounts };
+            // hardware.json (Razer LED counts, exit behaviours, anything added
+            // later) rides along untouched - see WithGigabyteHeaders.
+            var headers = new List<ArgbHeaderConfig>();
             for (int i = 0; i < rows.Count; i++)
             {
                 var (on, name, leds, order, strip) = rows[i];
                 if (on.IsChecked != true) continue;
-                newCfg.GigabyteArgbHeaders.Add(new ArgbHeaderConfig
+                headers.Add(new ArgbHeaderConfig
                 {
                     Header = i + 1,
                     Name = string.IsNullOrWhiteSpace(name.Text) ? $"ARGB Header {i + 1}" : name.Text.Trim(),
-                    Leds = int.TryParse(leds.Text, out int n) ? Math.Clamp(n, 1, MaxHeaderLeds) : 8,
+                    Leds = LedsOf(leds.Text),
                     ColorOrder = order.SelectedItem as string ?? "GRB",
                     Strip = strip.IsChecked == true,
                 });
             }
-            vm.ApplyHeaderConfig(newCfg);
+            vm.ApplyHeaderConfig(HardwareConfig.Load().WithGigabyteHeaders(headers));
             win.Close();
         }));
 

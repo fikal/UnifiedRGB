@@ -68,6 +68,7 @@ public sealed class HardwareConfig
             var def = new HardwareConfig();
             try { SafeFile.WriteAllText(PathName, JsonSerializer.Serialize(def, Opts)); }
             catch (Exception ex) { Log.Warn("hardware", $"hardware.json defaults could not be written: {ex.Message}"); }
+            RunningOnDefaults = true;
             return _loaded = def;
         }
 
@@ -80,6 +81,7 @@ public sealed class HardwareConfig
         {
             _saveBlocked = true;
             Log.Warn("hardware", $"hardware.json could not be read ({ex.Message}) - running on defaults; saves are off until the next launch");
+            RunningOnDefaults = true;
             return _loaded = new HardwareConfig();
         }
 
@@ -99,6 +101,7 @@ public sealed class HardwareConfig
             // for it and write that back on Save.
             foreach (var h in cfg.GigabyteArgbHeaders)
                 h.ColorOrder = (h.ColorOrder ?? "GRB").Trim().ToUpperInvariant();
+            RunningOnDefaults = false;
             return _loaded = cfg;
         }
         catch (Exception ex)
@@ -107,6 +110,7 @@ public sealed class HardwareConfig
             try { File.Copy(PathName, backup, overwrite: true); }
             catch { backup = "(backup failed - saves are off until the next launch)"; _saveBlocked = true; }
             Log.Warn("hardware", $"hardware.json unreadable ({ex.Message}) - using defaults; original kept at {backup}");
+            RunningOnDefaults = true;
             return _loaded = new HardwareConfig();
         }
     }
@@ -123,6 +127,31 @@ public sealed class HardwareConfig
         }
     }
 
+    /// <summary>True when the active config is the built-in defaults rather
+    /// than what the user saved: there was no file (first run, the defaults
+    /// were written out), or it was unreadable or corrupt at startup. A support
+    /// report says so, or the defaults' header list reads like a choice the
+    /// user made.</summary>
+    public static bool RunningOnDefaults { get; private set; }
+
+    /// <summary>The config in use was applied but not written: saves are off
+    /// for this session (see _saveBlocked), or the last write failed. The file
+    /// on disk may say something else.</summary>
+    public static bool InUseNotSaved { get; private set; }
+
+    /// <summary>A copy of this config with a new ARGB header list and EVERY
+    /// other section carried over (a JSON round trip, so a section added later
+    /// is carried too). The header dialog used to build a fresh config with
+    /// the headers and the Razer counts only, so its Save wiped every device's
+    /// "when the app is closed" choice (ExitBehaviors, added after that line
+    /// was written).</summary>
+    public HardwareConfig WithGigabyteHeaders(List<ArgbHeaderConfig> headers)
+    {
+        var copy = JsonSerializer.Deserialize<HardwareConfig>(JsonSerializer.Serialize(this, Opts), Opts) ?? new();
+        copy.GigabyteArgbHeaders = headers;
+        return copy;
+    }
+
     /// <summary>Persist and make this the active config (a device rescan
     /// rebuilds zones from it).</summary>
     public void Save()
@@ -131,10 +160,21 @@ public sealed class HardwareConfig
         {
             Log.Warn("hardware", "hardware.json save skipped: the file could not be read at startup (applied for this session only)");
             _loaded = this;
+            RunningOnDefaults = false;   // in use now is the user's choice, unsaved
+            InUseNotSaved = true;
             return;
         }
-        try { SafeFile.WriteAllText(PathName, JsonSerializer.Serialize(this, Opts)); }
-        catch (Exception ex) { Log.Warn("hardware", $"hardware.json save failed: {ex.Message}"); }
+        try
+        {
+            SafeFile.WriteAllText(PathName, JsonSerializer.Serialize(this, Opts));
+            InUseNotSaved = false;       // what is active is now what the user saved
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("hardware", $"hardware.json save failed: {ex.Message}");
+            InUseNotSaved = true;
+        }
+        RunningOnDefaults = false;       // active below either way: the user's choice
         _loaded = this;
     }
 }

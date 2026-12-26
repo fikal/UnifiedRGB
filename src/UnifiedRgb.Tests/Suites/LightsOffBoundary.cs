@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Net.Http;
 using System.Reflection;
 using UnifiedRgb.App;
@@ -64,6 +64,14 @@ static class LightsOffBoundarySuite
                 StandaloneCalibrationStopInTheDark(t);
                 ClientReleaseDuringCalibrationWaits(t);
                 HeaderTestPutBackInTheDark(t);
+                HeaderTestHoldsOverARunningEffect(t);
+                HeaderTestLightsEveryLedAsked(t);
+                HeaderTestThenSaveKeepsTheEffect(t);
+                SecondHeaderTestPutsTheFirstBack(t);
+                HeaderSaveKeepsTheOtherSections(t);
+                HeaderTestLeavesOtherDevicesAlone(t);
+                HeaderTestBlanksWhatItLit(t);
+                HeaderTestGoesDarkWithTheDesk(t);
                 BakeUploadYieldsToAClient(t);
                 BatteryReadingOfAReplacedDevice(t);
                 GsiStopDuringAParse(t);
@@ -826,6 +834,247 @@ static class LightsOffBoundarySuite
             vm.EndHeaderTest();
             Drain(vm);
             t.Check(!vm.Lighting.IsBlackedOut(board), "lit: the board's colours go back");
+        }
+        finally { Stop(vm); board.Dispose(); }
+    }
+
+    /// <summary>Header 2's per-LED stream packets: report id, 0x59, byte offset
+    /// (LE16), byte length, then the colours (see GigabyteIt5711.HeaderInfo).</summary>
+    static bool IsHeader2Stream(byte[] p) => p.Length > 5 && p[1] == 0x59;
+
+    static void HeaderTestHoldsOverARunningEffect(Harness t)
+    {
+        t.Section("V11b: a header test stays lit over the board's running effect, and the effect comes back after");
+        var vm = NewVm();
+        var hid = new FakeHid();
+        var board = new GigabyteIt5711(hid, 0x5711);
+        try
+        {
+            vm.Devices.Add(board);
+            vm.SelectedDevice = board;
+            vm.SelectedEffectChoice = vm.Effects.First(e => e.Name == "Breathing");
+            Thread.Sleep(150);
+            t.Equal(1, vm.Lighting.Engine.ChannelsFor(board).Count, "setup: an effect runs on the board");
+
+            vm.TestHeader(2, 8);
+            Drain(vm);
+            t.Equal(0, vm.Lighting.Engine.ChannelsFor(board).Count, "the test pauses the board's effect");
+            int written = hid.Features.Count;
+            Thread.Sleep(250);
+            t.Equal(written, hid.Features.Count,
+                "...and nothing writes the board while the test is up (was: the next effect frame re-initialised the board and took the white back off within ~16 ms, so Test showed nothing)");
+            var last = hid.Features.LastOrDefault(IsHeader2Stream);
+            t.Check(last != null && last[4] == 24 && last.Skip(5).Take(24).All(b => b == 0xFF),
+                "header 2's last stream is the test's white, all 8 LEDs");
+
+            vm.EndHeaderTest();
+            Drain(vm);
+            t.Equal(1, vm.Lighting.Engine.ChannelsFor(board).Count, "closing the dialog starts the board's effect again");
+
+            // Ended in the dark: the effect stays wanted and starts with the lights.
+            vm.TestHeader(2, 8);
+            Drain(vm);
+            vm.LightsOff();
+            Drain(vm);
+            vm.EndHeaderTest();
+            Drain(vm);
+            t.Equal(0, vm.Lighting.Engine.ChannelsFor(board).Count, "a test ended in the dark starts nothing");
+            vm.LightsSuppressed = false;
+            vm.RelightLeftovers();
+            Drain(vm);
+            t.Equal(1, vm.Lighting.Engine.ChannelsFor(board).Count, "...and the effect comes back with the lights");
+        }
+        finally { Stop(vm); board.Dispose(); }
+    }
+
+    static void HeaderTestLightsEveryLedAsked(Harness t)
+    {
+        t.Section("V11c: a 100-LED header test streams all 100 (the dialog allows 256; the view model cut it to 64)");
+        var vm = NewVm();
+        var hid = new FakeHid();
+        var board = new GigabyteIt5711(hid, 0x5711);
+        try
+        {
+            vm.Devices.Add(board);
+            Drain(vm);
+            int before = hid.Features.Count;
+            vm.TestHeader(2, 100);
+            Drain(vm);
+            int bytes = hid.Features.Skip(before).Where(IsHeader2Stream)
+                .Select(p => (p[2] | (p[3] << 8)) + p[4]).DefaultIfEmpty(0).Max();
+            t.Equal(300, bytes, "the stream reaches LED 100 (300 colour bytes)");
+            vm.EndHeaderTest();
+            Drain(vm);
+        }
+        finally { Stop(vm); board.Dispose(); }
+    }
+
+    static void HeaderTestThenSaveKeepsTheEffect(Harness t)
+    {
+        t.Section("V11d: Test, then Save & Rescan, then the dialog closes: the paused effect runs on the new board");
+        var vm = NewVm();
+        var hid = new FakeHid();
+        var board = new GigabyteIt5711(hid, 0x5711);
+        var fresh = new GigabyteIt5711(new FakeHid(), 0x5711);
+        var original = HardwareConfig.Load();
+        try
+        {
+            vm.Devices.Add(board);
+            vm.SelectedDevice = board;
+            vm.SelectedEffectChoice = vm.Effects.First(e => e.Name == "Breathing");
+            Thread.Sleep(100);
+            vm.TestHeader(2, 8);
+            Drain(vm);
+            vm.Redetect = () => new IRgbDevice[] { fresh };
+            vm.ApplyHeaderConfig(original);   // the dialog's Save: same layout, then a rescan
+            vm.EndHeaderTest();               // ...then its Closed
+            Drain(vm);
+            t.Equal(1, vm.Lighting.Engine.ChannelsFor(fresh).Count, "the rescan carried the paused effect to the new instance");
+            t.Equal(0, vm.Lighting.Engine.ChannelsFor(board).Count, "...and nothing runs on the replaced one");
+        }
+        finally { original.Save(); Stop(vm); board.Dispose(); fresh.Dispose(); }
+    }
+
+    static void SecondHeaderTestPutsTheFirstBack(Harness t)
+    {
+        t.Section("V11e: testing header 4 after header 2 puts header 2 back - one header lit at a time");
+        var vm = NewVm();
+        var hid = new FakeHid();
+        var board = new GigabyteIt5711(hid, 0x5711);   // default hardware.json: headers 2 and 4 are fans
+        try
+        {
+            vm.Devices.Add(board);
+            System.Array.Fill(vm.Lighting.FrameFor(board), new Rgb(10, 20, 30));
+            vm.Lighting.PushFrame(board);
+            Drain(vm);
+            vm.TestHeader(2, 8);
+            Drain(vm);
+            vm.TestHeader(4, 8);
+            Drain(vm);
+            static bool White(byte[]? p) => p != null && p.Skip(5).Take(p[4]).All(b => b == 0xFF);
+            var h2 = hid.Features.LastOrDefault(IsHeader2Stream);
+            var h4 = hid.Features.LastOrDefault(p => p.Length > 5 && p[1] == 0x63);
+            t.Check(h2 != null && !White(h2) && h2[5] == 20 && h2[6] == 10 && h2[7] == 30,
+                "header 2's last stream is its own colour again, in GRB (was: it stayed white while the dialog marked only header 4)");
+            t.Check(White(h4), "...and header 4 is the one lit white");
+            vm.EndHeaderTest();
+            Drain(vm);
+        }
+        finally { Stop(vm); board.Dispose(); }
+    }
+
+    static void HeaderSaveKeepsTheOtherSections(Harness t)
+    {
+        t.Section("V11f: saving the header list keeps every other hardware.json section");
+        var cfg = new HardwareConfig
+        {
+            RazerLedCounts = new() { ["00CF"] = 15 },
+            ExitBehaviors = new() { ["Some keyboard"] = new ExitBehavior { Mode = ExitMode.Static, ColorHex = "FF0000" } },
+        };
+        var saved = cfg.WithGigabyteHeaders(new() { new ArgbHeaderConfig { Header = 1, Leds = 12, Name = "AIO" } });
+        t.Equal(1, saved.GigabyteArgbHeaders.Count, "the new header list is the one saved");
+        t.Equal(15, saved.RazerLedCounts.GetValueOrDefault("00CF"), "Razer LED counts ride along");
+        t.Check(saved.ExitBehaviors.TryGetValue("Some keyboard", out var exit) && exit.Mode == ExitMode.Static && exit.ColorHex == "FF0000",
+            "...and so do the exit behaviours (was: Save & Rescan wiped every device's 'when the app is closed' choice)");
+        t.Check(!ReferenceEquals(saved.ExitBehaviors, cfg.ExitBehaviors), "a copy, not the live config's own dictionary");
+    }
+
+    static void HeaderTestLeavesOtherDevicesAlone(Harness t)
+    {
+        t.Section("V11g: a header test leaves another device's stopped effect on record (the capture a rescan carries over)");
+        var vm = NewVm();
+        var board = new GigabyteIt5711(new FakeHid(), 0x5711);
+        var kbd = new FakeDevice { Name = "V11g keyboard", LedCount = 4 };
+        try
+        {
+            vm.Devices.Add(board);
+            vm.Devices.Add(kbd);
+            vm.SelectedDevice = kbd;
+            vm.SelectedEffectChoice = vm.Effects.First(e => e.Name == "Breathing");
+            Drain(vm);
+            vm.Lighting.Engine.StopRange(kbd, 0, kbd.LedCount);   // the engine's failure breaker, which never tells the view model
+            t.Check(vm.CaptureState().Effects.Any(e => e.Device == kbd.Name), "setup: the stopped effect is still captured");
+            vm.TestHeader(2, 8);
+            Drain(vm);
+            t.Check(vm.CaptureState().Effects.Any(e => e.Device == kbd.Name),
+                "...and still captured after a header test (was: the pause dropped every stopped channel in the app)");
+            vm.EndHeaderTest();
+            Drain(vm);
+        }
+        finally { Stop(vm); board.Dispose(); }
+    }
+
+    static void HeaderTestBlanksWhatItLit(Harness t)
+    {
+        t.Section("V11h: LEDs a test lit past the next count go black - a smaller re-test, and the dialog closing");
+        var vm = NewVm();
+        var hid = new FakeHid();
+        var board = new GigabyteIt5711(hid, 0x5711);
+        try
+        {
+            vm.Devices.Add(board);
+            // A colour, not black: with an all-black frame the put-back and the
+            // blank send the same bytes, and a blank landing AFTER the put-back
+            // (header 2 left black) would pass.
+            System.Array.Fill(vm.Lighting.FrameFor(board), new Rgb(10, 20, 30));
+            vm.Lighting.PushFrame(board);
+            Drain(vm);
+
+            vm.TestHeader(2, 100);
+            Drain(vm);
+            int mark = hid.Features.Count;
+            vm.TestHeader(2, 20);
+            Drain(vm);
+            var after = hid.Features.Skip(mark).Where(IsHeader2Stream).ToList();
+            t.Check(after.Any(p => End(p) == 300 && All(p, 0)), "a 20-LED re-test first blacks out all 100 the last one lit");
+            t.Check(after.Count > 0 && End(after[^1]) == 60 && All(after[^1], 0xFF), "...then lights its own 20 white");
+
+            vm.TestHeader(2, 100);
+            Drain(vm);
+            mark = hid.Features.Count;
+            vm.EndHeaderTest();
+            Drain(vm);
+            var closed = hid.Features.Skip(mark).Where(IsHeader2Stream).ToList();
+            t.Check(closed.Any(p => End(p) == 300 && All(p, 0)),
+                "closing the dialog blacks out every LED the test lit, past the header's 8 (was: left to the firmware)");
+            t.Check(closed.Count > 0 && IsStoredColour(closed[^1]),
+                "...and the last write to header 2 is its own colour again: the black came first, the put-back after");
+        }
+        finally { Stop(vm); board.Dispose(); }
+    }
+
+    static int End(byte[] p) => (p[2] | (p[3] << 8)) + p[4];
+    static bool All(byte[] p, byte v) => p.Skip(5).Take(p[4]).All(b => b == v);
+    /// <summary>Frame colour (10,20,30) as the board's GRB stream carries it.</summary>
+    static bool IsStoredColour(byte[] p) => p[4] > 0 && p[4] % 3 == 0 &&
+        Enumerable.Range(0, p[4] / 3).All(i => p[5 + 3 * i] == 20 && p[6 + 3 * i] == 10 && p[7 + 3 * i] == 30);
+
+    static void HeaderTestGoesDarkWithTheDesk(Harness t)
+    {
+        t.Section("V11i: the PC going dark with the Headers… dialog open blacks out every LED a test lit");
+        var vm = NewVm();
+        var hid = new FakeHid();
+        var board = new GigabyteIt5711(hid, 0x5711);
+        try
+        {
+            vm.Devices.Add(board);
+            System.Array.Fill(vm.Lighting.FrameFor(board), new Rgb(10, 20, 30));
+            vm.Lighting.PushFrame(board);
+            Drain(vm);
+            vm.TestHeader(2, 100);
+            Drain(vm);
+            int mark = hid.Features.Count;
+            vm.LightsOff();
+            Drain(vm);
+            var dark = hid.Features.Skip(mark).Where(IsHeader2Stream).ToList();
+            t.Check(dark.Any(p => End(p) == 300 && All(p, 0)),
+                "all 100 tested LEDs go black, not only the header's 8 (was: the rest stayed white through the dark)");
+            t.Check(!dark.Any(p => p.Skip(5).Take(p[4]).Any(b => b != 0)), "...and nothing lit is written to header 2 in the dark");
+            mark = hid.Features.Count;
+            vm.EndHeaderTest();   // the dialog closing in the dark
+            Drain(vm);
+            t.Check(!hid.Features.Skip(mark).Where(IsHeader2Stream).Any(p => p.Skip(5).Take(p[4]).Any(b => b != 0)),
+                "closing the dialog in the dark keeps header 2 black");
         }
         finally { Stop(vm); board.Dispose(); }
     }

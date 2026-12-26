@@ -150,6 +150,27 @@ public sealed partial class MainViewModel
         }
         Say();
 
+        // The motherboard's ARGB header setup. Without it a board's LED total
+        // was the only clue to what the user had ticked in Headers..., and a
+        // setup carried over from an old board looked like a working one.
+        // Both halves: what the file asks for, and the zones the board actually
+        // built from it - the driver drops a header the board does not have, a
+        // count out of range and a duplicate, so the two can differ.
+        foreach (var board in Devices.OfType<GigabyteIt5711>())
+        {
+            var headers = HardwareConfig.Load().GigabyteArgbHeaders;
+            Say("motherboard ARGB headers in use (hardware.json)"
+                + (HardwareConfig.RunningOnDefaults ? " - BUILT-IN DEFAULTS this session: no file, or it could not be read" : "")
+                + (HardwareConfig.InUseNotSaved ? " - NOT SAVED (saves blocked, or the last save failed): the file on disk may differ" : "")
+                + (headers.Count == 0 ? ": none ticked" : ":"));
+            foreach (var h in headers.OrderBy(h => h.Header))
+                Say($"  header {h.Header}: {h.Leds} LED(s), {h.ColorOrder}{(h.Strip ? ", strip" : "")}, named '{h.Name}'");
+            Say($"  zones {board.Name} is driving:");
+            foreach (var z in board.Zones)
+                Say($"    {z.Name}: {z.Count} LED(s), {(z.IsFan ? "per-LED" : "one colour")}");
+            Say();
+        }
+
         // The devices we could see and could NOT use. This is the half of the
         // picture a bundle never carried: "not detected" was indistinguishable
         // from "held by Synapse" and from "needs administrator", and answering

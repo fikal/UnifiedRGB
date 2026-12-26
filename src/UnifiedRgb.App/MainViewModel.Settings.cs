@@ -496,6 +496,8 @@ public sealed partial class MainViewModel
         // upload already queued, would otherwise reach the fans after them and
         // animate a desk that is meant to be dark.
         _bake.CancelInFlight();
+        // A header test the Headers… dialog left lit (see BlankHeaderTest).
+        if (Devices.OfType<GigabyteIt5711>().FirstOrDefault() is { } board) BlankHeaderTest(board);
         foreach (var d in Devices) _lighting.PushBlack(d);
         // The pump LCD isn't an RGB device, so blank it separately - otherwise
         // sleep/lock leaves the screen lit.
